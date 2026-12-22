@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/iponly"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/service/oomkiller"
@@ -64,6 +65,7 @@ type Endpoint struct {
 	listenPort     uint16
 	workers        int
 	peers          []peerConfig
+	legacyRouting  bool
 	hasDomainPeer  bool
 	deviceOptions  device.Options
 	device         device.Device
@@ -80,6 +82,8 @@ type Endpoint struct {
 }
 
 type peerConfig struct {
+	tag      string
+	stack    *peerStack
 	options  wireguard.PeerOptions
 	address  M.Socksaddr
 	reserved [3]byte
@@ -98,7 +102,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		listenPort:     options.ListenPort,
 		workers:        options.Workers,
 	}
-	if options.Detour != "" && options.ListenPort != 0 {
+	if options.Detour.Tag != "" && options.ListenPort != 0 {
 		return nil, E.New("`listen_port` is conflict with `detour`")
 	}
 	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
@@ -113,7 +117,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	ep.outboundDialer = outboundDialer
-	if options.Detour == "" {
+	if options.Detour.Tag == "" {
 		ep.udpDialer, err = dialer.NewDefault(ctx, options.DialerOptions)
 		if err != nil {
 			return nil, err
@@ -126,8 +130,25 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, E.Cause(err, "parse private key")
 	}
+	ep.legacyRouting = common.Any(options.Peers, func(peer option.WireGuardPeer) bool {
+		return peer.AllowedIPs != nil
+	})
+	if ep.legacyRouting {
+		deprecated.Report(ctx, deprecated.OptionWireGuardAllowedIPs)
+	}
+	peerTags := make(map[string]bool)
 	for peerIndex, rawPeer := range options.Peers {
+		if rawPeer.Tag != "" {
+			if ep.legacyRouting {
+				return nil, E.New("peer tag is not supported with allowed_ips")
+			}
+			if peerTags[rawPeer.Tag] {
+				return nil, E.New("duplicate WireGuard peer tag: ", rawPeer.Tag)
+			}
+			peerTags[rawPeer.Tag] = true
+		}
 		peer := peerConfig{
+			tag: rawPeer.Tag,
 			options: wireguard.PeerOptions{
 				AllowedIPs:          rawPeer.AllowedIPs,
 				PersistentKeepalive: time.Duration(rawPeer.PersistentKeepaliveInterval) * time.Second,
@@ -144,8 +165,17 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 				return nil, E.Cause(err, "parse pre shared key for peer ", peerIndex)
 			}
 		}
-		if len(rawPeer.AllowedIPs) == 0 {
-			return nil, E.New("missing allowed ips for peer ", peerIndex)
+		if ep.legacyRouting {
+			if len(rawPeer.AllowedIPs) == 0 {
+				return nil, E.New("missing allowed ips for peer ", peerIndex)
+			}
+		} else if peerIndex == 0 {
+			peer.options.AllowedIPs = []netip.Prefix{
+				netip.PrefixFrom(netip.IPv4Unspecified(), 0),
+				netip.PrefixFrom(netip.IPv6Unspecified(), 0),
+			}
+		} else {
+			peer.stack = &peerStack{endpoint: ep}
 		}
 		if len(rawPeer.Reserved) > 0 {
 			if len(rawPeer.Reserved) != 3 {
@@ -159,8 +189,8 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		ep.peers = append(ep.peers, peer)
 	}
 	var allowedPrefixBuilder netipx.IPSetBuilder
-	for _, peer := range options.Peers {
-		for _, prefix := range peer.AllowedIPs {
+	for _, peer := range ep.peers {
+		for _, prefix := range peer.options.AllowedIPs {
 			allowedPrefixBuilder.AddPrefix(prefix)
 		}
 	}
@@ -244,7 +274,12 @@ func (w *Endpoint) initialize() error {
 		peers[i] = peer.options
 		peers[i].Endpoint = w.link.Endpoint(peer.address, peer.reserved)
 	}
-	err = wgDevice.SetPeers(peers, nil)
+	err = wgDevice.SetPeers(peers, func(index int, peer *wireguard.Peer[struct{}]) {
+		if stack := w.peers[index].stack; stack != nil {
+			stack.peer = peer
+			peer.SetUnmatchedReceiver(stack.writeInbound)
+		}
+	})
 	if err != nil {
 		return E.Errors(err, w.link.Close(), tunnelDevice.Close())
 	}
@@ -262,13 +297,7 @@ func (w *Endpoint) newLink(wgDevice *wireguard.Device[struct{}]) *udp.Link[struc
 	if w.udpDialer == nil {
 		return udp.NewDetourLink(w.ctx, wgDevice, options, w.outboundDialer)
 	}
-	options.ListenPacket = func(ctx context.Context, network string, address netip.AddrPort) (net.PacketConn, error) {
-		return w.udpDialer.ListenUDP(ctx, w.logger, network, address)
-	}
-	options.Connect = func(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
-		connectDialer := net.Dialer{Control: w.udpDialer.UDPListenerControl()}
-		return connectDialer.DialContext(ctx, N.NetworkUDP, destination.String())
-	}
+	options.Listener = w.udpDialer
 	powerManager := service.FromContext[*powerreport.Manager](w.ctx)
 	if powerManager != nil {
 		recorder := powerManager.Recorder()
@@ -347,7 +376,13 @@ func (w *Endpoint) close() error {
 		w.pauseCallback = nil
 	}
 	w.stateAccess.Unlock()
-	return w.link.Close()
+	err := w.link.Close()
+	for _, peer := range w.peers {
+		if peer.stack != nil {
+			err = E.Errors(err, peer.stack.close())
+		}
+	}
+	return err
 }
 
 func (w *Endpoint) MultiplexEnabled() bool {
@@ -511,9 +546,13 @@ func (w *Endpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (w *Endpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	return w.judgeFlow(w.system, network, source, destination, firstPacket)
+}
+
+func (w *Endpoint) judgeFlow(system bool, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
 	for _, localPrefix := range w.localAddresses {
 		if destination.Addr() == localPrefix.Addr() {
-			if w.system {
+			if system {
 				return tun.FlowVerdict{Action: tun.ActionAccept}
 			}
 			return adapter.JudgeHostFlow(w.ctx, w.network, w.logger, network, source, destination)
